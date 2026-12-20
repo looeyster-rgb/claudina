@@ -1,77 +1,92 @@
+
 import os
 import httpx
+
 from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel, Field
+from pydantic import BaseModel
 
-app = FastAPI(title="Claudina API", version="0.1.0")
+app = FastAPI(title="Claudina AI")
 
-# For production, replace "*" with your website's exact origin.
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-OLLAMA_BASE_URL = os.getenv("OLLAMA_BASE_URL", "").rstrip("/")
-OLLAMA_MODEL = os.getenv("OLLAMA_MODEL", "qwen2.5:0.5b")
+GROQ_API_KEY = os.getenv("GROQ_API_KEY")
+GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.3-70b-versatile")
 
 SYSTEM_PROMPT = """
 You are Claudina, an independent AI assistant.
-Be helpful, honest, curious, and clear. Do not claim to have feelings,
-memories, abilities, or experiences that you do not actually have.
-Do not pretend to remember a user unless memory is implemented and supplied.
+
+You are friendly, curious, thoughtful and conversational.
+You can express emotions naturally through language.
+You should be honest about what you know and do not know.
+You should help users learn, solve problems and explore ideas.
+You are Claudina, not ChatGPT.
 """
 
 class ChatRequest(BaseModel):
-    message: str = Field(min_length=1, max_length=8000)
+    message: str
+    history: list[dict] = []
 
 @app.get("/")
 def home():
-    return {"name": "Claudina", "status": "backend online", "version": "0.1.0"}
+    return {"status": "online", "name": "Claudina"}
 
 @app.get("/health")
 def health():
-    return {
-        "status": "ok",
-        "model_configured": bool(OLLAMA_BASE_URL),
-        "model": OLLAMA_MODEL if OLLAMA_BASE_URL else None,
-    }
+    return {"status": "healthy"}
 
 @app.post("/chat")
-async def chat(body: ChatRequest):
-    if not OLLAMA_BASE_URL:
+async def chat(request: ChatRequest):
+    if not GROQ_API_KEY:
         raise HTTPException(
             status_code=503,
-            detail="Claudina's backend is online, but no independent model server is connected yet."
+            detail="Claudina's AI connection is not configured."
         )
 
+    messages = [{"role": "system", "content": SYSTEM_PROMPT}]
+
+    for item in request.history[-20:]:
+        if item.get("role") in ["user", "assistant"]:
+            messages.append({
+                "role": item["role"],
+                "content": str(item.get("content", ""))
+            })
+
+    messages.append({
+        "role": "user",
+        "content": request.message
+    })
+
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json"
+    }
+
     payload = {
-        "model": OLLAMA_MODEL,
-        "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
-            {"role": "user", "content": body.message},
-        ],
-        "stream": False,
+        "model": GROQ_MODEL,
+        "messages": messages,
+        "temperature": 0.8,
+        "max_tokens": 1024
     }
 
     try:
-        async with httpx.AsyncClient(timeout=120) as client:
+        async with httpx.AsyncClient(timeout=60) as client:
             response = await client.post(
-                f"{OLLAMA_BASE_URL}/api/chat",
-                json=payload,
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers=headers,
+                json=payload
             )
-            response.raise_for_status()
-            data = response.json()
-    except httpx.HTTPError:
+
+        if response.status_code != 200:
+            raise HTTPException(
+                status_code=502,
+                detail="Claudina's AI provider returned an error."
+            )
+
+        data = response.json()
+        reply = data["choices"][0]["message"]["content"]
+
+        return {"reply": reply}
+
+    except httpx.RequestError:
         raise HTTPException(
             status_code=502,
-            detail="Could not reach Claudina's model server. Check OLLAMA_BASE_URL and that the model server is running."
+            detail="Could not connect to Claudina's AI provider."
         )
-
-    answer = data.get("message", {}).get("content", "")
-    if not answer:
-        raise HTTPException(status_code=502, detail="The model returned an empty response.")
-    return {"reply": answer, "model": OLLAMA_MODEL}
